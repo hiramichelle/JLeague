@@ -1,25 +1,17 @@
 """
-J-League 勝敗予想ツール (Streamlit)
+J-League 勝敗予想ツール (Streamlit / SFRT08非依存・軽量版)
 
 前提:
   Supabase に以下のVIEW/テーブルが作成済みであること
-    - standings      (season, competition, team, played, wins, draws, losses,
-                       goals_for, goals_against, goal_diff, points, position)
-    - recent_form     (team, season, competition, games_counted, form_string,
-                       recent_points, recent_goals_for, recent_goals_against)
-
-必要な環境変数 / secrets:
-    SUPABASE_URL
-    SUPABASE_KEY   (anon key推奨。読み取り専用アプリなのでservice_roleは避ける)
-
-ローカル実行:
-    pip install streamlit supabase pandas
-    streamlit run app.py
-
-Secretsの置き方 (ローカル):
-    .streamlit/secrets.toml に以下を記載
-        SUPABASE_URL = "https://xxxxx.supabase.co"
-        SUPABASE_KEY = "xxxxxxxxxxxx"
+    - standings              (season, competition, team, played, wins, draws, losses,
+                               goals_for, goals_against, goal_diff, points, position)
+    - recent_form            (team, season, competition, games_counted, form_string,
+                               recent_points, recent_goals_for, recent_goals_against)
+    - home_away_splits       (team, season, competition, is_home, played,
+                               win_rate_pct, avg_goals_for, avg_goals_against)
+    - team_section_standings (season, competition, team, section_no, position)
+    - jleague_matches        (season, competition, section, home_team, away_team,
+                               score, is_finished)
 """
 
 from __future__ import annotations
@@ -29,13 +21,7 @@ import math
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-import streamlit_shadcn_ui as ui
 from supabase import create_client
-
-# ─────────────────────────────────────────
-# 初期設定
-# (page_configはルーター側のapp.pyで一元設定するため、ここでは行わない)
-# ─────────────────────────────────────────
 
 
 @st.cache_resource
@@ -49,68 +35,18 @@ def get_client():
 
 
 @st.cache_data(ttl=300)
-def load_standings() -> pd.DataFrame:
+def load_table_paginated(table_name: str, page_size: int = 1000) -> pd.DataFrame:
     client = get_client()
-    res = client.table("standings").select("*").execute()
-    return pd.DataFrame(res.data)
-
-
-@st.cache_data(ttl=300)
-def load_recent_form() -> pd.DataFrame:
-    client = get_client()
-    res = client.table("recent_form").select("*").execute()
-    return pd.DataFrame(res.data)
-
-
-@st.cache_data(ttl=300)
-def load_home_away_splits() -> pd.DataFrame:
-    client = get_client()
-    res = client.table("home_away_splits").select("*").execute()
-    return pd.DataFrame(res.data)
-
-
-@st.cache_data(ttl=300)
-def load_team_season_stats() -> pd.DataFrame:
-    client = get_client()
-    res = client.table("team_season_stats_joined").select("*").execute()
-    return pd.DataFrame(res.data)
-
-
-@st.cache_data(ttl=300)
-def load_jleague_matches() -> pd.DataFrame:
-    client = get_client()
-    page_size = 1000
     all_rows: list[dict] = []
     start = 0
     while True:
         res = (
-            client.table("jleague_matches")
+            client.table(table_name)
             .select("*")
             .range(start, start + page_size - 1)
             .execute()
         )
-        batch = res.data
-        all_rows.extend(batch)
-        if len(batch) < page_size:
-            break
-        start += page_size
-    return pd.DataFrame(all_rows)
-
-
-@st.cache_data(ttl=300)
-def load_section_standings() -> pd.DataFrame:
-    client = get_client()
-    page_size = 1000
-    all_rows: list[dict] = []
-    start = 0
-    while True:
-        res = (
-            client.table("team_section_standings")
-            .select("*")
-            .range(start, start + page_size - 1)
-            .execute()
-        )
-        batch = res.data
+        batch = res.data or []
         all_rows.extend(batch)
         if len(batch) < page_size:
             break
@@ -128,100 +64,85 @@ def render_form_badges(form_string: str | None) -> str:
 
 
 def minmax_normalize(series: pd.Series) -> pd.Series:
+    if series.empty:
+        return series
     lo, hi = series.min(), series.max()
-    if hi == lo:
-        return series.apply(lambda _: 0.5)
+    if pd.isna(lo) or pd.isna(hi) or hi == lo:
+        return pd.Series(0.5, index=series.index)
     return (series - lo) / (hi - lo)
 
 
 # ─────────────────────────────────────────
-# データロード
+# データロード（試合結果由来のみ・SFRT08廃止）
 # ─────────────────────────────────────────
 
-standings_df = load_standings()
-form_df = load_recent_form()
-home_away_df = load_home_away_splits()
-stats_df = load_team_season_stats()
-section_standings_df = load_section_standings()
-
-# jleague_matchesの取得
 try:
-    jleague_matches = load_jleague_matches()
+    standings_df = load_table_paginated("standings")
+    form_df = load_table_paginated("recent_form")
+    home_away_df = load_table_paginated("home_away_splits")
+    section_standings_df = load_table_paginated("team_section_standings")
+    jleague_matches = load_table_paginated("jleague_matches")
 except Exception as e:
-    st.error(f"試合データ取得エラー: {e}")
-    st.stop()
-
-# 列名の確認・修正
-if jleague_matches is None:
-    st.error("jleague_matchesがNoneです")
+    st.error(f"Supabaseデータ取得エラー: {e}")
     st.stop()
 
 if jleague_matches.empty:
-    st.error(f"jleague_matchesが空です。Supabaseのjleague_matchesテーブルにデータがあるか確認してください。")
-    st.write(f"取得されたデータ: {jleague_matches}")
+    st.error("jleague_matches が空です。Supabase側のデータ取得を確認してください。")
     st.stop()
 
-# 必要な列が存在するか確認
 required_cols = ["season", "competition", "section", "home_team", "away_team"]
-missing_cols = [col for col in required_cols if col not in jleague_matches.columns]
+missing_cols = [c for c in required_cols if c not in jleague_matches.columns]
 if missing_cols:
-    st.error(f"jleague_matchesテーブルに必要な列が不足しています: {missing_cols}")
-    st.write(f"実際の列: {jleague_matches.columns.tolist()}")
+    st.error(f"jleague_matches に必要な列が不足しています: {missing_cols}")
     st.stop()
 
 if standings_df.empty:
-    st.warning("standings データが空です。Supabase側のデータ取得・VIEW作成が完了しているか確認してください。")
+    st.warning("standings データが空です。VIEW作成・更新を確認してください。")
     st.stop()
 
 # ─────────────────────────────────────────
-# サイドバー: シーズン/大会/チーム/重み設定
+# サイドバー: 入力専用
 # ─────────────────────────────────────────
 
 st.sidebar.header("設定")
 
-season_options = sorted(standings_df["season"].unique(), reverse=True)
+season_options = sorted(standings_df["season"].dropna().unique(), reverse=True)
 season = st.sidebar.selectbox("シーズン", season_options)
 
-competition_options = sorted(standings_df[standings_df["season"] == season]["competition"].unique())
-# デフォルトはＪ３をプリセット(存在すれば)
-default_competition_index = competition_options.index("Ｊ３") if "Ｊ３" in competition_options else 0
-competition = st.sidebar.selectbox("大会", competition_options, index=default_competition_index)
+competition_options = sorted(
+    standings_df[standings_df["season"] == season]["competition"].dropna().unique()
+)
+default_comp_idx = competition_options.index("Ｊ３") if "Ｊ３" in competition_options else 0
+competition = st.sidebar.selectbox("大会", competition_options, index=default_comp_idx)
 
-# 該当シーズン・大会の試合データを絞り込み
 matches_scoped = jleague_matches[
-    (jleague_matches["season"] == season) & 
-    (jleague_matches["competition"] == competition)
+    (jleague_matches["season"] == season) & (jleague_matches["competition"] == competition)
 ]
-
 if matches_scoped.empty:
-    st.error(f"{season} {competition}の試合データがありません")
+    st.error(f"{season} {competition} の試合データがありません")
     st.stop()
 
-# チーム選択(ホーム/アウェイ問わず、この大会に出場する全チームが対象)
 all_teams = sorted(
-    set(matches_scoped["home_team"].unique()) | set(matches_scoped["away_team"].unique())
+    set(matches_scoped["home_team"].dropna().unique())
+    | set(matches_scoped["away_team"].dropna().unique())
 )
-# デフォルトは相模原をプリセット(存在すれば)
-default_team_index = all_teams.index("相模原") if "相模原" in all_teams else 0
-team = st.sidebar.selectbox("チーム", all_teams, index=default_team_index)
+default_team_idx = all_teams.index("相模原") if "相模原" in all_teams else 0
+team = st.sidebar.selectbox("チーム", all_teams, index=default_team_idx)
 
-# 選択したチームが関わる全試合(ホーム/アウェイ両方)
 team_matches = matches_scoped[
     (matches_scoped["home_team"] == team) | (matches_scoped["away_team"] == team)
 ]
-
 if team_matches.empty:
     st.sidebar.warning("該当試合がありません")
     st.stop()
 
-# 対戦相手の一覧(重複無し)
-def _opponent_of(row):
-    return row["away_team"] if row["home_team"] == team else row["home_team"]
-
-opponents = sorted(team_matches.apply(_opponent_of, axis=1).unique())
+opponents = sorted(
+    team_matches.apply(
+        lambda r: r["away_team"] if r["home_team"] == team else r["home_team"], axis=1
+    ).unique()
+)
 opponent = st.sidebar.selectbox("対戦相手", opponents)
 
-# 選択したチーム×対戦相手の組み合わせの試合(ホーム/アウェイ2試合あることが多い)
 matches_between = team_matches[
     ((team_matches["home_team"] == team) & (team_matches["away_team"] == opponent))
     | ((team_matches["home_team"] == opponent) & (team_matches["away_team"] == team))
@@ -232,10 +153,9 @@ if matches_between.empty:
     st.stop()
 
 if len(matches_between) > 1:
-    # 複数試合(ホーム/アウェイ2試合)ある場合は選択させる
     def _match_label(row):
         side = "ホーム" if row["home_team"] == team else "アウェイ"
-        status = "消化済み" if row["is_finished"] else "未消化"
+        status = "消化済み" if row.get("is_finished") else "未消化"
         return f"{row['section']} ({side}・{status})"
 
     matches_between["_label"] = matches_between.apply(_match_label, axis=1)
@@ -244,28 +164,25 @@ if len(matches_between) > 1:
 else:
     match_row = matches_between.iloc[0]
 
-# 選択された試合から実際のホーム/アウェイを確定
 home_team = match_row["home_team"]
 away_team = match_row["away_team"]
 match_section = match_row["section"]
-match_is_finished = bool(match_row["is_finished"])
+match_is_finished = bool(match_row.get("is_finished", False))
 
 st.sidebar.divider()
-st.sidebar.subheader("重み設定")
-w_points = st.sidebar.slider("勝点(順位)の重み", 0.0, 1.0, 0.4, 0.05)
+st.sidebar.subheader("重み・調整設定")
+w_points = st.sidebar.slider("勝点(順位)の重み", 0.0, 1.0, 0.40, 0.05)
 w_goal_diff = st.sidebar.slider("得失点差の重み", 0.0, 1.0, 0.25, 0.05)
 w_form = st.sidebar.slider("直近5試合フォームの重み", 0.0, 1.0, 0.25, 0.05)
-w_home_away = st.sidebar.slider("ホーム/アウェイ実績の重み", 0.0, 1.0, 0.2, 0.05)
-home_advantage = st.sidebar.slider("ホームアドバンテージ(一律加点)", 0.0, 0.5, 0.1, 0.05)
+w_home_away = st.sidebar.slider("ホーム/アウェイ実績の重み", 0.0, 1.0, 0.20, 0.05)
+home_advantage = st.sidebar.slider("ホームアドバンテージ(一律加点)", 0.0, 0.5, 0.10, 0.05)
 draw_factor = st.sidebar.slider("引き分けの出やすさ", 0.0, 1.0, 0.35, 0.05)
-
-st.sidebar.caption(
-    "「ホーム/アウェイ実績の重み」はチームごとの実際のホーム勝率・アウェイ勝率を反映します。"
-    "「ホームアドバンテージ」は全チーム共通の一律加点です。"
+manual_adjustment = st.sidebar.slider(
+    "手動調整(ホーム有利+ / アウェイ有利-)", -1.0, 1.0, 0.0, 0.05
 )
 
 # ─────────────────────────────────────────
-# メイン: 順位表
+# メインエリア
 # ─────────────────────────────────────────
 
 scoped = standings_df[
@@ -273,12 +190,9 @@ scoped = standings_df[
 ].sort_values("position")
 
 st.title("⚽ J-League Data Viewer")
-st.caption(f"{season}シーズン {competition} ／ Team Basis")
+st.caption(f"{season}シーズン {competition} ／ Team Basis (試合結果ベース)")
 
-# ─────────────────────────────────────────
-# メイン: 試合情報 (対戦済み結果 or 対戦予定)
-# ─────────────────────────────────────────
-
+# 1. 試合情報
 st.subheader("試合情報")
 if match_is_finished:
     score_text = f" {match_row['score']} " if pd.notna(match_row.get("score")) else " vs "
@@ -286,78 +200,54 @@ if match_is_finished:
 else:
     st.info(f"**{match_section}** で対戦予定：{home_team}（ホーム） vs {away_team}（アウェイ）")
 
-st.subheader("順位表")
-display_cols = [
-    "position", "team", "played", "points", "wins", "draws", "losses",
-    "goals_for", "goals_against", "goal_diff",
-]
-st.dataframe(
-    scoped[display_cols].rename(columns={
-        "position": "順位", "team": "チーム", "played": "試合数",
-        "points": "勝点", "wins": "勝", "draws": "分", "losses": "負",
-        "goals_for": "得点", "goals_against": "失点",
-        "goal_diff": "得失点差",
-    }),
-    hide_index=True,
-    width='stretch',
-)
+# 2. 順位表（expanderで格納）
+with st.expander("順位表（試合結果から集計）", expanded=False):
+    display_cols = [
+        "position", "team", "played", "points", "wins", "draws", "losses",
+        "goals_for", "goals_against", "goal_diff",
+    ]
+    available_cols = [c for c in display_cols if c in scoped.columns]
+    st.dataframe(
+        scoped[available_cols].rename(columns={
+            "position": "順位", "team": "チーム", "played": "試合数",
+            "points": "勝点", "wins": "勝", "draws": "分", "losses": "負",
+            "goals_for": "得点", "goals_against": "失点", "goal_diff": "得失点差",
+        }),
+        hide_index=True,
+        width="stretch",
+    )
 
-# ─────────────────────────────────────────
-# メイン: チームサマリー (スコアカード)
-# ─────────────────────────────────────────
-
+# 3. スコアカード（st.metric + 枠線で代替実装）
 st.subheader("チームサマリー")
 
 
-def render_score_cards(team_name: str, label: str):
-    row_standing = scoped[scoped["team"] == team_name]
-    row_stats = stats_df[
-        (stats_df["short_name"] == team_name)
-        & (stats_df["season"] == season)
-        & (stats_df["competition"] == competition)
-    ]
-
-    position_value = "―"
-    goals_for_value = "―"
-    goals_against_value = "―"
-    if not row_standing.empty:
-        r = row_standing.iloc[0]
-        position_value = f"{int(r['position'])}位"
-        goals_for_value = str(int(r["goals_for"]))
-        goals_against_value = str(int(r["goals_against"]))
-
-    scoring_rate_value = "―"
-    conceding_rate_value = "―"
-    if not row_stats.empty:
-        s = row_stats.iloc[0]
-        if pd.notna(s.get("shot_conversion_pct")):
-            scoring_rate_value = f"{s['shot_conversion_pct']:.1f}%"
-        if pd.notna(s.get("opponent_conversion_pct")):
-            conceding_rate_value = f"{s['opponent_conversion_pct']:.1f}%"
-
-    st.markdown(f"**{label}: {team_name}**")
-    cols = st.columns(5)
-    with cols[0]:
-        ui.card(title="現在順位", content=position_value, key=f"card_position_{label}")
-    with cols[1]:
-        ui.card(title="総得点", content=goals_for_value, key=f"card_gf_{label}")
-    with cols[2]:
-        ui.card(title="総失点", content=goals_against_value, key=f"card_ga_{label}")
-    with cols[3]:
-        ui.card(title="得点率", content=scoring_rate_value, description="得点/シュート数", key=f"card_scoring_{label}")
-    with cols[4]:
-        ui.card(title="失点率", content=conceding_rate_value, description="失点/被シュート数", key=f"card_conceding_{label}")
+def render_scorecard(team_name: str, label: str):
+    row = scoped[scoped["team"] == team_name]
+    with st.container(border=True):
+        st.markdown(f"**{label}: {team_name}**")
+        if row.empty:
+            st.caption("順位データなし")
+            return
+        r = row.iloc[0]
+        played = max(int(r.get("played", 0) or 0), 1)
+        gf = int(r.get("goals_for", 0) or 0)
+        ga = int(r.get("goals_against", 0) or 0)
+        cols = st.columns(5)
+        cols[0].metric("現在順位", f"{int(r['position'])}位")
+        cols[1].metric("勝点", f"{int(r['points'])}")
+        cols[2].metric("総得点", f"{gf}", f"{gf / played:.2f}/試合")
+        cols[3].metric("総失点", f"{ga}", f"{ga / played:.2f}/試合")
+        cols[4].metric("得失点差", f"{int(r['goal_diff']):+d}")
 
 
-render_score_cards(home_team, "ホーム")
-render_score_cards(away_team, "アウェイ")
+c_card_h, c_card_a = st.columns(2)
+with c_card_h:
+    render_scorecard(home_team, "ホーム")
+with c_card_a:
+    render_scorecard(away_team, "アウェイ")
 
-# ─────────────────────────────────────────
-# メイン: 直近フォーム比較
-# ─────────────────────────────────────────
-
+# 4. 直近フォーム比較
 st.subheader("直近5試合トレンド")
-
 col_home, col_away = st.columns(2)
 
 
@@ -373,7 +263,6 @@ def render_team_form_panel(container, team_name: str, label: str, is_home: bool)
         & (home_away_df["competition"] == competition)
         & (home_away_df["is_home"] == is_home)
     ]
-
     with container:
         st.markdown(f"**{label}: {team_name}**")
         if not row_form.empty:
@@ -387,7 +276,7 @@ def render_team_form_panel(container, team_name: str, label: str, is_home: bool)
             st.write("直近試合データなし")
 
         ha_label = "ホーム" if is_home else "アウェイ"
-        if not row_ha.empty and pd.notna(row_ha.iloc[0]["win_rate_pct"]):
+        if not row_ha.empty and pd.notna(row_ha.iloc[0].get("win_rate_pct")):
             h = row_ha.iloc[0]
             st.write(
                 f"{ha_label}成績: {int(h['played'])}試合 勝率{h['win_rate_pct']}% "
@@ -400,112 +289,84 @@ def render_team_form_panel(container, team_name: str, label: str, is_home: bool)
 render_team_form_panel(col_home, home_team, "ホーム", is_home=True)
 render_team_form_panel(col_away, away_team, "アウェイ", is_home=False)
 
-# ─────────────────────────────────────────
-# メイン: 順位変動グラフ
-# ─────────────────────────────────────────
-
+# 5. 順位変動グラフ（複数チーム選択対応）
 st.subheader("順位変動")
-
-progress_scoped = section_standings_df[
+progress_all = section_standings_df[
     (section_standings_df["season"] == season)
     & (section_standings_df["competition"] == competition)
-    & (section_standings_df["team"].isin([home_team, away_team]))
-].sort_values(["team", "section_no"])
+]
 
-if progress_scoped.empty:
+if progress_all.empty:
     st.write("順位変動データがありません")
 else:
-    fig = px.line(
-        progress_scoped,
-        x="section_no",
-        y="position",
-        color="team",
-        markers=True,
-        labels={"section_no": "節", "position": "順位", "team": "チーム"},
+    available_teams = sorted(progress_all["team"].dropna().unique())
+    default_teams = [t for t in [home_team, away_team] if t in available_teams]
+    selected_teams = st.multiselect(
+        "比較するチームを選択",
+        options=available_teams,
+        default=default_teams,
+        key="rank_chart_teams",
     )
-    # 順位は数値が小さいほど上位なので、Y軸を反転させて「上が1位」になるようにする
-    max_position = int(progress_scoped["position"].max())
-    fig.update_yaxes(autorange="reversed", dtick=1, range=[max_position + 0.5, 0.5])
-    fig.update_xaxes(dtick=1)
-    st.plotly_chart(fig, width='stretch')
+    progress_scoped = progress_all[progress_all["team"].isin(selected_teams)].sort_values(
+        ["team", "section_no"]
+    )
+    if progress_scoped.empty:
+        st.info("表示するチームを1つ以上選択してください。")
+    else:
+        fig = px.line(
+            progress_scoped,
+            x="section_no",
+            y="position",
+            color="team",
+            markers=True,
+            labels={"section_no": "節", "position": "順位", "team": "チーム"},
+        )
+        max_position = int(progress_scoped["position"].max())
+        fig.update_yaxes(autorange="reversed", dtick=1, range=[max_position + 0.5, 0.5])
+        fig.update_xaxes(dtick=1)
+        st.plotly_chart(fig, width="stretch")
 
-# ─────────────────────────────────────────
-# チーム別集計結果 (SFRT08データ)
-# ─────────────────────────────────────────
-
-st.subheader("チーム別集計結果")
-
-col_home_stats, col_away_stats = st.columns(2)
-
-
-def render_team_stats_panel(container, team_name: str, label: str):
-    row_stats = stats_df[
-        (stats_df["short_name"] == team_name)
-        & (stats_df["season"] == season)
-        & (stats_df["competition"] == competition)
-    ]
-
-    with container:
-        st.markdown(f"**{label}: {team_name}**")
-        if not row_stats.empty and pd.notna(row_stats.iloc[0]["played"]):
-            s = row_stats.iloc[0]
-            st.write(f"試合数: {int(s['played'])}")
-            st.write(f"一試合平均得点: {s['avg_goals_per_match']:.2f}")
-        else:
-            st.write("統計データなし")
-
-
-render_team_stats_panel(col_home_stats, home_team, "ホーム")
-render_team_stats_panel(col_away_stats, away_team, "アウェイ")
-
-# ─────────────────────────────────────────
-# 予測ロジック
-# ─────────────────────────────────────────
-
+# 6. 勝敗予測（攻守バランス＋手動調整）
 st.subheader("勝敗予測")
 
 if home_team == away_team:
     st.info("ホームとアウェイに同じチームが選択されています。異なるチームを選んでください。")
 else:
-    # 正規化された特徴量を作成 (リーグ内の全チームを母集団として min-max)
-    norm_points = minmax_normalize(scoped.set_index("team")["points"])
-    norm_goal_diff = minmax_normalize(scoped.set_index("team")["goal_diff"])
+    scoped_idx = scoped.set_index("team")
+    norm_points = minmax_normalize(scoped_idx["points"])
+    norm_goal_diff = minmax_normalize(scoped_idx["goal_diff"])
 
-    form_indexed = form_df[
+    form_scoped = form_df[
         (form_df["season"] == season) & (form_df["competition"] == competition)
     ].set_index("team")
-    # フォームデータが無いチームは中央値で埋める
-    recent_points_series = form_indexed["recent_points"].reindex(scoped["team"]).fillna(
-        form_indexed["recent_points"].median() if not form_indexed.empty else 0
-    )
-    norm_form = minmax_normalize(recent_points_series)
+    recent_series = form_scoped["recent_points"].reindex(scoped_idx.index)
+    recent_series = recent_series.fillna(recent_series.median() if not recent_series.dropna().empty else 0)
+    norm_form = minmax_normalize(recent_series)
 
-    # ホーム/アウェイ別の勝率を正規化 (母集団は「ホームでの記録」「アウェイでの記録」それぞれ)
     ha_scoped = home_away_df[
         (home_away_df["season"] == season) & (home_away_df["competition"] == competition)
     ]
-    home_win_rate = ha_scoped[ha_scoped["is_home"] == True].set_index("team")["win_rate_pct"]  # noqa: E712
-    away_win_rate = ha_scoped[ha_scoped["is_home"] == False].set_index("team")["win_rate_pct"]  # noqa: E712
-    norm_home_win_rate = minmax_normalize(home_win_rate.reindex(scoped["team"]).fillna(home_win_rate.median()))
-    norm_away_win_rate = minmax_normalize(away_win_rate.reindex(scoped["team"]).fillna(away_win_rate.median()))
+    home_wr = ha_scoped[ha_scoped["is_home"] == True].set_index("team")["win_rate_pct"]  # noqa: E712
+    away_wr = ha_scoped[ha_scoped["is_home"] == False].set_index("team")["win_rate_pct"]  # noqa: E712
+    norm_home_wr = minmax_normalize(home_wr.reindex(scoped_idx.index).fillna(home_wr.median()))
+    norm_away_wr = minmax_normalize(away_wr.reindex(scoped_idx.index).fillna(away_wr.median()))
 
     def team_score(team_name: str, is_home: bool) -> float:
-        score = (
-            w_points * norm_points.get(team_name, 0.5)
-            + w_goal_diff * norm_goal_diff.get(team_name, 0.5)
-            + w_form * norm_form.get(team_name, 0.5)
+        base = (
+            w_points * float(norm_points.get(team_name, 0.5))
+            + w_goal_diff * float(norm_goal_diff.get(team_name, 0.5))
+            + w_form * float(norm_form.get(team_name, 0.5))
         )
         if is_home:
-            score += w_home_away * norm_home_win_rate.get(team_name, 0.5)
-            score += home_advantage
+            base += w_home_away * float(norm_home_wr.get(team_name, 0.5))
+            base += home_advantage + manual_adjustment
         else:
-            score += w_home_away * norm_away_win_rate.get(team_name, 0.5)
-        return score
+            base += w_home_away * float(norm_away_wr.get(team_name, 0.5))
+        return base
 
     score_home = team_score(home_team, is_home=True)
     score_away = team_score(away_team, is_home=False)
 
-    # 3値(勝ち/分け/負け)への変換: strength を指数化してBradley-Terry風に配分
     sensitivity = 5.0
     strength_home = math.exp(score_home * sensitivity)
     strength_away = math.exp(score_away * sensitivity)
@@ -525,12 +386,24 @@ else:
 
     top = max(("home", p_home), ("draw", p_draw), ("away", p_away), key=lambda x: x[1])
     label_map = {"home": f"{home_team}の勝利", "draw": "引き分け", "away": f"{away_team}の勝利"}
-    st.success(f"予測: **{label_map[top[0]]}** が最有力(確率 {top[1] * 100:.1f}%)")
+    st.success(f"予測: **{label_map[top[0]]}** が最有力 (確率 {top[1] * 100:.1f}%)")
+
+    # 攻守バランス比較（試合結果の平均得点/失点から算出）
+    if home_team in scoped_idx.index and away_team in scoped_idx.index:
+        h_row, a_row = scoped_idx.loc[home_team], scoped_idx.loc[away_team]
+        h_played = max(int(h_row.get("played", 0) or 0), 1)
+        a_played = max(int(a_row.get("played", 0) or 0), 1)
+        off_diff = (int(h_row["goals_for"]) / h_played) - (int(a_row["goals_for"]) / a_played)
+        def_diff = (int(a_row["goals_against"]) / a_played) - (int(h_row["goals_against"]) / h_played)
+
+        m1, m2 = st.columns(2)
+        m1.metric("得点力差 (H - A /試合)", f"{off_diff:+.2f}", "攻撃有利" if off_diff > 0 else "守備/拮抗")
+        m2.metric("守備力差 (A失点 - H失点 /試合)", f"{def_diff:+.2f}", "守備有利" if def_diff > 0 else "攻撃/拮抗")
 
     with st.expander("計算の内訳を見る"):
-        st.write(f"{home_team} スコア: {score_home:.3f} (ホームアドバンテージ込み)")
-        st.write(f"{away_team} スコア: {score_away:.3f}")
-        st.caption(
-            "スコアは「勝点・得失点差・直近フォーム・ホーム/アウェイでの実績」をリーグ内で0〜1に正規化し、"
-            "サイドバーの重みで加重平均したものです。あくまで簡易的なヒューリスティックモデルです。"
-        )
+        st.json({
+            "home_score": round(score_home, 3),
+            "away_score": round(score_away, 3),
+            "manual_adjustment_to_home": manual_adjustment,
+            "draw_factor": draw_factor,
+        })
